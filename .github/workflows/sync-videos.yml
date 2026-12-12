@@ -33,7 +33,7 @@ jobs:
       - name: Download and upload shard videos to videos-v1 release
         run: |
           python3 - <<'PY'
-          import concurrent.futures, json, os, subprocess, tempfile, time
+          import concurrent.futures, json, os, subprocess, tempfile, threading, time
           from pathlib import Path
 
           origin = os.environ["SOURCE_ORIGIN"].rstrip("/")
@@ -46,19 +46,19 @@ jobs:
           mine = [it for i, it in enumerate(items) if i % shard_total == shard_idx]
           print(f"Shard {shard_idx}/{shard_total}: {len(mine)} videos to process", flush=True)
 
-          # Fetch existing assets
           r = subprocess.run(["gh", "release", "view", tag, "--repo", repo, "--json", "assets"], capture_output=True, text=True)
           existing = {a["name"] for a in json.loads(r.stdout).get("assets", [])} if r.returncode == 0 else set()
           print(f"Existing assets in {tag}: {len(existing)}", flush=True)
 
+          lock = threading.Lock()
           failures = []
-          done = 0
+          state = {"done": 0}
 
           def worker(it):
-              nonlocal done
               name = it["name"]
               if name in existing:
-                  done += 1
+                  with lock:
+                      state["done"] += 1
                   return
               src = it["path"] if it["path"].startswith("http") else f"{origin}{it['path']}"
               with tempfile.TemporaryDirectory() as td:
@@ -80,11 +80,13 @@ jobs:
                           time.sleep(2 * (attempt + 1))
                       if last_err:
                           raise RuntimeError(last_err)
-                      done += 1
-                      if done % 10 == 0 or done == len(mine):
-                          print(f"  [shard {shard_idx}] {done}/{len(mine)} done", flush=True)
+                      with lock:
+                          state["done"] += 1
+                          if state["done"] % 10 == 0 or state["done"] == len(mine):
+                              print(f"  [shard {shard_idx}] {state['done']}/{len(mine)} done", flush=True)
                   except Exception as e:
-                      failures.append((name, str(e)))
+                      with lock:
+                          failures.append((name, str(e)))
                       print(f"  [ERROR] {name}: {e}", flush=True)
 
           with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
@@ -92,5 +94,5 @@ jobs:
 
           if failures:
               raise SystemExit(f"Shard {shard_idx} had {len(failures)} failures: {failures[:5]}")
-          print(f"Shard {shard_idx} COMPLETE ({done}/{len(mine)})!", flush=True)
+          print(f"Shard {shard_idx} COMPLETE ({state['done']}/{len(mine)})!", flush=True)
           PY
