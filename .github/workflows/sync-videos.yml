@@ -1,0 +1,96 @@
+name: Sync Property Videos to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_origin:
+        description: "Temporary HTTPS origin hosting source video files"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  upload-shard:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_ORIGIN: ${{ inputs.source_origin }}
+      SHARD_INDEX: ${{ matrix.shard }}
+      SHARD_TOTAL: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            video-manifest.json
+          sparse-checkout-cone-mode: false
+
+      - name: Download and upload shard videos to videos-v1 release
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures, json, os, subprocess, tempfile, time
+          from pathlib import Path
+
+          origin = os.environ["SOURCE_ORIGIN"].rstrip("/")
+          shard_idx = int(os.environ["SHARD_INDEX"])
+          shard_total = int(os.environ["SHARD_TOTAL"])
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = "videos-v1"
+
+          items = json.loads(Path("video-manifest.json").read_text())
+          mine = [it for i, it in enumerate(items) if i % shard_total == shard_idx]
+          print(f"Shard {shard_idx}/{shard_total}: {len(mine)} videos to process", flush=True)
+
+          # Fetch existing assets
+          r = subprocess.run(["gh", "release", "view", tag, "--repo", repo, "--json", "assets"], capture_output=True, text=True)
+          existing = {a["name"] for a in json.loads(r.stdout).get("assets", [])} if r.returncode == 0 else set()
+          print(f"Existing assets in {tag}: {len(existing)}", flush=True)
+
+          failures = []
+          done = 0
+
+          def worker(it):
+              nonlocal done
+              name = it["name"]
+              if name in existing:
+                  done += 1
+                  return
+              src = it["path"] if it["path"].startswith("http") else f"{origin}{it['path']}"
+              with tempfile.TemporaryDirectory() as td:
+                  dst = Path(td) / name
+                  try:
+                      subprocess.run(["curl", "-fsSL", "--retry", "4", "--retry-delay", "2", "-o", str(dst), src], check=True)
+                      if dst.stat().st_size == 0:
+                          raise RuntimeError("Empty download")
+                      last_err = None
+                      for attempt in range(4):
+                          up = subprocess.run(
+                              ["gh", "release", "upload", tag, str(dst), "--repo", repo, "--clobber"],
+                              capture_output=True, text=True
+                          )
+                          if up.returncode == 0:
+                              last_err = None
+                              break
+                          last_err = up.stderr.strip() or up.stdout.strip()
+                          time.sleep(2 * (attempt + 1))
+                      if last_err:
+                          raise RuntimeError(last_err)
+                      done += 1
+                      if done % 10 == 0 or done == len(mine):
+                          print(f"  [shard {shard_idx}] {done}/{len(mine)} done", flush=True)
+                  except Exception as e:
+                      failures.append((name, str(e)))
+                      print(f"  [ERROR] {name}: {e}", flush=True)
+
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+              list(ex.map(worker, mine))
+
+          if failures:
+              raise SystemExit(f"Shard {shard_idx} had {len(failures)} failures: {failures[:5]}")
+          print(f"Shard {shard_idx} COMPLETE ({done}/{len(mine)})!", flush=True)
+          PY
